@@ -3,7 +3,7 @@
 # (https://github.com/idPlatformKit/Orchestrator/blob/main/docs/compositions/app.md).
 # The CI adds the image it built, by digest, and deploys it to the tenant's
 # staging, then prod, through pull requests on the instances repository.
-name: app
+name: hello-go
 services:
   db: { type: postgres }
 components:
