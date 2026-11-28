@@ -1,0 +1,123 @@
+name: ci
+
+# Tests on every change. On main, also builds the image once, publishes it to
+# GHCR, and opens the pull request that deploys it, by digest, to the
+# tenant's staging environment on the instances repository. Prod gets the
+# same image through the promote workflow.
+#
+# Configuration (see README.md):
+#   variables IDPK_TENANT          the tenant this app belongs to
+#             IDPK_INSTANCES_REPO  <owner>/<repo> of the installation's instances repository
+#             IDPK_DEPLOY_APP_ID   the deployer GitHub App's ID
+#   secret    IDPK_DEPLOY_APP_PRIVATE_KEY
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      - run: go test -v ./...
+
+  # Not in the template repository itself: only in the apps created from it.
+  image:
+    needs: test
+    if: github.event_name != 'pull_request' && !github.event.repository.is_template
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.ref.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Name
+        id: name
+        run: |
+          repo=${GITHUB_REPOSITORY,,}
+          echo "repository=ghcr.io/$repo" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      # amd64 and arm64 (kind on Apple silicon runs arm64). Go cross-compiles:
+      # no emulation.
+      - name: Build and publish
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.name.outputs.repository }}:${{ steps.name.outputs.tag }}
+          push: true
+      - name: Reference by digest
+        id: ref
+        run: echo "image=${{ steps.name.outputs.repository }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    needs: image
+    runs-on: ubuntu-24.04
+    concurrency: deploy-staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+      - name: Check the configuration
+        id: target
+        env:
+          TENANT: ${{ vars.IDPK_TENANT }}
+          INSTANCES: ${{ vars.IDPK_INSTANCES_REPO }}
+          APP_ID: ${{ vars.IDPK_DEPLOY_APP_ID }}
+          HAS_KEY: ${{ secrets.IDPK_DEPLOY_APP_PRIVATE_KEY != '' }}
+        run: |
+          missing=""
+          [ -n "$TENANT" ] || missing="$missing variable IDPK_TENANT,"
+          [ -n "$INSTANCES" ] || missing="$missing variable IDPK_INSTANCES_REPO,"
+          [ -n "$APP_ID" ] || missing="$missing variable IDPK_DEPLOY_APP_ID,"
+          [ "$HAS_KEY" = true ] || missing="$missing secret IDPK_DEPLOY_APP_PRIVATE_KEY,"
+          if [ -n "$missing" ]; then
+            echo "::error::Not configured for deployment, missing:${missing%,}. See README.md."
+            exit 1
+          fi
+          echo "owner=${INSTANCES%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${INSTANCES#*/}" >> "$GITHUB_OUTPUT"
+      # A short-lived token of the deployer GitHub App, for the instances
+      # repository only.
+      - uses: actions/create-github-app-token@v2
+        id: token
+        with:
+          app-id: ${{ vars.IDPK_DEPLOY_APP_ID }}
+          private-key: ${{ secrets.IDPK_DEPLOY_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.IDPK_INSTANCES_REPO }}
+          token: ${{ steps.token.outputs.token }}
+          path: instances
+      - name: Open the deployment pull request
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+          TENANT: ${{ vars.IDPK_TENANT }}
+          INSTANCES: ${{ vars.IDPK_INSTANCES_REPO }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          AUTHOR: ${{ github.event.head_commit.author.name || github.actor }}
+        run: ./app/.idpk/deploy.sh staging

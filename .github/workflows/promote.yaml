@@ -1,0 +1,65 @@
+name: promote
+
+# Promotes to prod exactly what runs in staging: the spec and the image
+# digest of the staging App on the instances repository's main branch, not
+# this repository's current app.yaml. Opens the pull request on the
+# instances repository; merging it deploys. Run it from the Actions tab
+# (Run workflow), once staging was checked.
+#
+# Same configuration as the ci workflow (see README.md).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    concurrency: deploy-prod
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+      - name: Check the configuration
+        id: target
+        env:
+          TENANT: ${{ vars.IDPK_TENANT }}
+          INSTANCES: ${{ vars.IDPK_INSTANCES_REPO }}
+          APP_ID: ${{ vars.IDPK_DEPLOY_APP_ID }}
+          HAS_KEY: ${{ secrets.IDPK_DEPLOY_APP_PRIVATE_KEY != '' }}
+        run: |
+          missing=""
+          [ -n "$TENANT" ] || missing="$missing variable IDPK_TENANT,"
+          [ -n "$INSTANCES" ] || missing="$missing variable IDPK_INSTANCES_REPO,"
+          [ -n "$APP_ID" ] || missing="$missing variable IDPK_DEPLOY_APP_ID,"
+          [ "$HAS_KEY" = true ] || missing="$missing secret IDPK_DEPLOY_APP_PRIVATE_KEY,"
+          if [ -n "$missing" ]; then
+            echo "::error::Not configured for deployment, missing:${missing%,}. See README.md."
+            exit 1
+          fi
+          echo "owner=${INSTANCES%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${INSTANCES#*/}" >> "$GITHUB_OUTPUT"
+      # A short-lived token of the deployer GitHub App, for the instances
+      # repository only.
+      - uses: actions/create-github-app-token@v2
+        id: token
+        with:
+          app-id: ${{ vars.IDPK_DEPLOY_APP_ID }}
+          private-key: ${{ secrets.IDPK_DEPLOY_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.IDPK_INSTANCES_REPO }}
+          token: ${{ steps.token.outputs.token }}
+          path: instances
+      - name: Open the promotion pull request
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+          TENANT: ${{ vars.IDPK_TENANT }}
+          INSTANCES: ${{ vars.IDPK_INSTANCES_REPO }}
+          AUTHOR: ${{ github.actor }}
+        run: ./app/.idpk/deploy.sh prod
